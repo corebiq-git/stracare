@@ -36,8 +36,15 @@ function renderWorkspace(data) {
         section.hidden = data.sections[section.dataset.section] !== true;
     });
     if (data.subscription) {
-        const formatDay = value => new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeZone: 'UTC' })
-            .format(new Date(value + 'T00:00:00Z'));
+        const formatDay = value => {
+            if (typeof value !== 'string' || !value) return 'Not set';
+            const day = value.slice(0, 10);
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return 'Not set';
+            const parsed = new Date(day + 'T00:00:00Z');
+            return Number.isNaN(parsed.getTime())
+                ? 'Not set'
+                : new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeZone: 'UTC' }).format(parsed);
+        };
         put('plan', data.subscription.plan);
         put('purchase-date', formatDay(data.subscription.purchaseDate));
         put('valid-until', formatDay(data.subscription.validUntil));
@@ -53,6 +60,7 @@ function renderWorkspace(data) {
         }
         put('admin-count', number.format(data.adminCount || 0));
         put('user-count', number.format(data.userCount || 0));
+        put('licensed-user-count', number.format(data.licensedUserCount || 0));
         put('branch-count', number.format(data.branchCount || 0));
         const hasAdmin = (data.adminCount || 0) > 0;
         provisioningForm.elements.namedItem('adminEmail').closest('label').hidden = hasAdmin;
@@ -167,13 +175,18 @@ provisioningForm.addEventListener('submit', async event => {
     const maxBranches = Number(provisioningForm.elements.namedItem('maxBranches').value);
     const adminEmail = provisioningForm.elements.namedItem('adminEmail').value.trim();
     const adminPassword = provisioningForm.elements.namedItem('adminPassword').value;
-    const status = byId('provisioning-status');
+    if ((adminEmail && !adminPassword) || (!adminEmail && adminPassword)) {
+        put('provisioning-status', 'Enter both the initial admin email and password, or leave both blank to save limits only.');
+        return;
+    }
     submit.disabled = true;
     put('provisioning-status', 'Saving workspace limits…');
     try {
         await saveLicence({ maxUsers, maxBranches });
         if (adminEmail && adminPassword) {
             await createInitialAdmin({ email: adminEmail, password: adminPassword });
+            provisioningForm.elements.namedItem('adminEmail').value = '';
+            provisioningForm.elements.namedItem('adminPassword').value = '';
         }
         put('provisioning-status', 'Provisioning settings saved.');
         renderWorkspace((await load()).data);
