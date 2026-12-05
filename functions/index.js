@@ -108,7 +108,7 @@ function preventSelfManagement(targetEmail, callerEmail) {
 }
 
 async function preventLastAdminRemoval(db, targetEmail) {
-  const adminSnapshot = await db.collection('users').where('role', '==', 'admin').limit(2).get();
+  const adminSnapshot = await db.collection('users').where('role', '==', 'admin').get();
   if (adminSnapshot.size <= 1 && adminSnapshot.docs.some(snapshot => snapshot.id === targetEmail)) {
     throw new HttpsError('failed-precondition', 'The last administrator cannot be demoted or deleted.');
   }
@@ -132,7 +132,8 @@ async function checkCapacity(db, tx, collectionName, limitKey) {
   tx.set(ref, {...limits, capacityUpdatedAt:new Date()}, {merge:true});
 }
 exports.saveLicence = onCall({region:'us-central1'}, async request => {
-  if (request.auth?.token?.licenceDeveloper !== true) throw new HttpsError('permission-denied','Developer claim required.');
+  const { profile } = await careProfile(request);
+  if (profile?.role !== 'developer') throw new HttpsError('permission-denied','Developer account required.');
   const {maxBranches,maxUsers} = request.data || {};
   if (![maxBranches,maxUsers].every(n=>Number.isSafeInteger(n)&&n>=1&&n<=10000)) throw new HttpsError('invalid-argument','Invalid limits.');
   const db=getFirestore(databaseId);
@@ -146,6 +147,40 @@ exports.saveLicence = onCall({region:'us-central1'}, async request => {
     return limits;
   });
 });
+
+exports.createInitialAdmin = onCall({region:'us-central1'}, async request=>{
+  const {profile,db}=await careProfile(request);
+  if(profile?.role !== 'developer') throw new HttpsError('permission-denied','Developer account required.');
+  const email=normalizeEmail(request.data?.email);
+  protectOwner(email);
+  const password=request.data?.password;
+  if(typeof password !== 'string'||password.length<6) throw new HttpsError('invalid-argument','The initial admin password must be at least 6 characters.');
+  const admins=await db.collection('users').where('role','==','admin').limit(1).get();
+  if(!admins.empty) throw new HttpsError('failed-precondition','An administrator already exists. Use User Access Management for additional users.');
+  let userRecord;
+  try{
+    userRecord=await getAuth().createUser({email,password});
+    await db.runTransaction(async tx=>{
+      await checkCapacity(db,tx,'users','maxUsers');
+      tx.create(db.doc(`users/${email}`),{
+        role:'admin',
+        branch:'ALL',
+        authUid:userRecord.uid,
+        updatedAt:new Date()
+      });
+    });
+  }catch(error){
+    if(userRecord){
+      try{await getAuth().deleteUser(userRecord.uid);}catch(rollbackError){logger.error('Unable to roll back initial admin account.',rollbackError);}
+    }
+    if(error instanceof HttpsError) throw error;
+    if(error.code==='auth/email-already-exists'||error.code===6) throw new HttpsError('already-exists','An account already exists for this email.');
+    logger.error('Unable to create initial administrator.',error);
+    throw new HttpsError('internal','Unable to create the initial administrator.');
+  }
+  return {email};
+});
+
 exports.createLicensedBranch = onCall({region:'us-central1'}, async request=>{
   const {db}=await requireAdmin(request);
   const data=request.data||{};
@@ -177,6 +212,10 @@ exports.createManagedUser = onCall({ region: 'us-central1' }, async request => {
   const { role, branch } = validateUserFields(request.data || {});
   if (role === 'admin' && !isSuperAdmin) throw new HttpsError('permission-denied','Only Super Admin can create administrators.');
   if (role === 'developer') throw new HttpsError('permission-denied','Developer accounts require trusted provisioning.');
+  if (role === 'user') {
+    const branchSnapshot = await db.collection('branches').where('name','==',branch).limit(1).get();
+    if (branchSnapshot.empty) throw new HttpsError('failed-precondition','Select a registered clinic branch before creating this user.');
+  }
   const password = request.data?.password;
   if (typeof password !== 'string' || password.length < 6) {
     throw new HttpsError('invalid-argument', 'Password must be at least 6 characters.');
@@ -221,6 +260,10 @@ exports.updateManagedUser = onCall({ region: 'us-central1' }, async request => {
   protectOwner(currentEmail);
   protectOwner(email);
   const { role, branch } = validateUserFields(request.data || {});
+  if (role === 'user') {
+    const branchSnapshot = await db.collection('branches').where('name','==',branch).limit(1).get();
+    if (branchSnapshot.empty) throw new HttpsError('failed-precondition','Select a registered clinic branch before saving this user.');
+  }
   const password = request.data?.password;
   if (password !== undefined && password !== '' && (typeof password !== 'string' || password.length < 6)) {
     throw new HttpsError('invalid-argument', 'Password must be at least 6 characters.');
@@ -483,12 +526,22 @@ exports.getDeveloperWorkspace = onCall({ region: 'us-central1' }, async request 
   const role = await requireDeveloperWorkspaceRole(request);
   const settings = (await workspaceRef().get()).data() || {};
   const sections = workspaceSections(role, settings);
+  const db = getFirestore(databaseId);
+  const [usersSnapshot, branchesSnapshot, licenceSnapshot, adminSnapshot] = await Promise.all([
+    db.collection('users').get(),
+    db.collection('branches').get(),
+    db.doc('settings/licence').get(),
+    db.collection('users').where('role','==','admin').get()
+  ]);
   return {
     role,
     sections,
     projectId: projectId || '',
+    adminCount: adminSnapshot.size,
+    userCount: usersSnapshot.size,
+    branchCount: branchesSnapshot.size,
     ...(sections.subscription ? {
-      subscription: {...professionalLicence, ...(await getFirestore(databaseId).doc('settings/licence').get()).data()}
+      subscription: {...professionalLicence, ...licenceSnapshot.data()}
     } : {}),
     ...(sections.alerts ? { notice: typeof settings.notice === 'string' ? settings.notice : '' } : {}),
     ...(role === 'admin' ? { adminNotice: typeof settings.notice === 'string' ? settings.notice : '' } : {})
